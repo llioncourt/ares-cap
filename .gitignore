@@ -1,0 +1,6 @@
+win/tools/
+*.mp4
+*.pcm
+*.json
+*.gd
+*.wav
