@@ -20,6 +20,10 @@ One event per line: `<frame> <port 1|2> <button> <0|1>` (1 = press, 0 = release)
 
 `tools/gmv2cap.py movie.gmv script.txt [--offset N]` converts a Gens movie file into this script format. Note that a TAS recorded on Gens will usually not stay in sync on ares, because ares emulates the Z80/68000 bus timing that Gens did not; the converter is there for experiments, not for guaranteed playback.
 
+### MAME input recordings (Golden Axe 32X)
+
+`tools/inp2cap.py recording.inp script.txt [--offset N] [--active LOG]` converts a MAME 0.264 recording of `goldnaxeud` into this script format for the Golden Axe 32X port, with the port's buttons (A magic, B jump, C attack). Coins are left out (the port is free play), and so are the Start presses that did nothing on the arcade (no credit, or the player already in the game), which on the port would start a game or pause it; `--active` takes the log `tools/inp_active.lua` writes when MAME plays the same recording, so only the presses that started or continued a game are kept. The events keep the arcade's frame numbers: the port starts the arcade program later than MAME and drops frames at other moments, so `--offset` has to line the start up and the game may still drift from the recording.
+
 ## Windows package (`win/`)
 
 `SETUP.bat` downloads a portable Python (embeddable, standard library only) and a portable ffmpeg into `tools\` next to the scripts; nothing is installed system-wide and nothing touches PATH or the registry. `CAPTURE.bat <rom> <frames> <out> [input.txt] [scale]` runs the capture and the mux in one go. `ares-cap.exe` is a static MinGW-w64 build and depends only on Windows system DLLs.
