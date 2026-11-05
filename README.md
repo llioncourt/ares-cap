@@ -24,6 +24,28 @@ One event per line: `<frame> <port 1|2> <button> <0|1>` (1 = press, 0 = release)
 
 `tools/inp2cap.py recording.inp script.txt [--offset N] [--active LOG]` converts a MAME 0.264 recording of `goldnaxeud` into this script format for the Golden Axe 32X port, with the port's buttons (A magic, B jump, C attack). Coins are left out (the port is free play), and so are the Start presses that did nothing on the arcade (no credit, or the player already in the game), which on the port would start a game or pause it; `--active` takes the log `tools/inp_active.lua` writes when MAME plays the same recording, so only the presses that started or continued a game are kept. The events keep the arcade's frame numbers: the port starts the arcade program later than MAME and drops frames at other moments, so `--offset` has to line the start up and the game may still drift from the recording.
 
+### Debugging (Mega Drive / 32X)
+
+```
+--no-video                    no ffmpeg and no video file (faster; frames still counted)
+--save-state <frame> <file>   write the machine's state once <frame> frames are done; the
+                              message gives the frame it is at (ares runs to a point it can
+                              save at): pass that one to --load-state
+--load-state <file> <frame>   start from that state, counting frames from <frame>; the
+                              script's events up to <frame> are applied first
+--trace-68k <frame>           from <frame> on, the 68000's instructions with their
+                              registers (ares's tracer) into a ring of --trace-lines
+                              lines (default 300000), written to <out>_68k.txt at the end
+--trace-stop <lo>-<hi>        (hex) the ring stops 256 lines after an instruction there
+--dump <memory> <file>        at the end, one of the core's debugger memories by name
+                              ("CPU RAM": the 68000's work RAM)
+```
+
+A crash late in a long run: `--save-state` a few hundred frames before it once, then
+`--load-state` with `--trace-68k` and `--trace-stop` on a range the 68000 should never
+run from once the game is running (32X on: `000100-3FFFFF`, no cartridge there) for the
+instructions that led there. A state belongs to the ares build that wrote it.
+
 ## Windows package (`win/`)
 
 `SETUP.bat` downloads a portable Python (embeddable, standard library only) and a portable ffmpeg into `tools\` next to the scripts; nothing is installed system-wide and nothing touches PATH or the registry. `CAPTURE.bat <rom> <frames> <out> [input.txt] [scale]` runs the capture and the mux in one go. `ares-cap.exe` is a static MinGW-w64 build and depends only on Windows system DLLs.

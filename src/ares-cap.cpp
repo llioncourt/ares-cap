@@ -6,6 +6,18 @@
 //   ares-cap --rom game.bin [--system "Mega Drive"] --frames 3600 --out capture
 //            [--input script.txt] [--fps-out] [--region NTSC-U]
 //
+// Debugging (Mega Drive / 32X):
+//   --no-video                    no ffmpeg, no video file (faster; frames still counted)
+//   --save-state <frame> <file>   write the machine's state once <frame> frames are done (the
+//                                 message gives the frame it is at: give that to --load-state)
+//   --load-state <file> <frame>   start from that state, counting frames from <frame>
+//                                 (the script's events up to <frame> are applied first)
+//   --trace-68k <frame>           from <frame> on, the 68000's instructions (ares's tracer)
+//                                 into a ring of --trace-lines lines (default 300000),
+//                                 written to <out>_68k.txt at the end
+//   --trace-stop <lo>-<hi>        (hex) the ring stops 256 lines after an instruction there
+//   --dump <memory> <file>        at the end, a debugger memory by name ("CPU RAM", ...)
+//
 // Input script: one event per line:  <frame> <port 1|2> <button> <0|1>
 //   buttons: up down left right a b c x y z mode start   (Mega Drive / 32X)
 //            up down left right 1 2 pause                 (Master System; pause is the console button)
@@ -65,6 +77,84 @@ struct Capture : ares::Platform {
   // current pressed buttons, per port
   map<string, bool> held[2];
 
+  // debugging
+  bool noVideo = false;
+  u64 saveFrame = 0; string saveFile;
+  string loadFile;
+  u64 traceFrom = ~0ull; u32 traceLines = 300000;
+  u32 stopLo = 1, stopHi = 0; s32 stopAfter = -1;
+  vector<string> ring; u64 ringNext = 0; bool traceOn = false;
+  vector<string> dumps;   // name, file, name, file...
+
+  auto log(ares::Node::Debugger::Tracer::Tracer node, string_view message) -> void override {
+    if(!traceOn || stopAfter == 0) return;
+    string line = message;
+    if(stopAfter < 0 && stopLo <= stopHi) {
+      auto f = line.split("  ", 2L);
+      if(f.size() > 1) {
+        u32 a = f[1].strip().hex();
+        if(a >= stopLo && a <= stopHi) stopAfter = 256;
+      }
+    } else if(stopAfter > 0) {
+      stopAfter--;
+    }
+    if(ring.size() < traceLines) ring.append(line);
+    else ring[ringNext % traceLines] = line;
+    ringNext++;
+  }
+
+  auto traceStart() -> void {
+    for(auto& t : root->find<ares::Node::Debugger::Tracer::Instruction>()) {
+      if(t->component() == "CPU") { t->setFile(true); traceOn = true; }
+    }
+    print("trace: 68000 from frame ", framesDone, traceOn ? "" : " (no tracer found)", "\n");
+  }
+
+  auto traceWrite() -> void {
+    if(!traceOn) return;
+    file_buffer f;
+    if(!f.open({outBase, "_68k.txt"}, file::mode::write)) return;
+    u64 n = min<u64>(ringNext, traceLines);
+    for(u64 i : range(n)) {
+      auto& line = ring[(ringNext - n + i) % traceLines];
+      f.write({line.data(), line.size()});
+      f.write({(const u8*)"\n", 1});
+    }
+    print("trace: ", n, " lines to ", outBase, "_68k.txt\n");
+  }
+
+  auto stateSave(string location) -> void {
+    if(auto state = root->serialize()) {
+      file::write(location, {state.data(), state.size()});
+      print("state: saved at frame ", framesDone, " to ", location, "\n");
+    } else print("error: no state\n");
+  }
+
+  auto stateLoad(string location) -> bool {
+    auto memory = file::read(location);
+    if(!memory) return print("error: cannot read state\n"), false;
+    serializer state{memory.data(), (u32)memory.size()};
+    if(!root->unserialize(state)) return print("error: state not loaded\n"), false;
+    print("state: loaded ", location, ", frame ", framesDone, "\n");
+    return true;
+  }
+
+  auto dumpMemories() -> void {
+    for(u32 i = 0; i + 1 < dumps.size(); i += 2) {
+      bool found = false;
+      for(auto& m : root->find<ares::Node::Debugger::Memory>()) {
+        if(m->name() != dumps[i]) continue;
+        vector<u8> data;
+        for(u32 a : range(m->size())) data.append(m->read(a));
+        file::write(dumps[i + 1], {data.data(), data.size()});
+        print("dump: ", dumps[i], " (", m->size(), " bytes) to ", dumps[i + 1], "\n");
+        found = true;
+        break;
+      }
+      if(!found) print("dump: no memory named ", dumps[i], "\n");
+    }
+  }
+
   // ---- Platform ----
   auto attach(ares::Node::Object node) -> void override {
     if(auto screen = node->cast<ares::Node::Video::Screen>()) {
@@ -105,7 +195,7 @@ struct Capture : ares::Platform {
       canvasWidth = outW; canvasHeight = outH;
       canvas.resize(canvasWidth * canvasHeight);
       print("canvas: ", canvasWidth, "x", canvasHeight, " (core ", width, "x", height, ")\n");
-      if(!openEncoder()) { print("error: cannot start ffmpeg\n"); exit(1); }
+      if(!noVideo && !openEncoder()) { print("error: cannot start ffmpeg\n"); exit(1); }
     }
     if(outW != canvasWidth || outH != canvasHeight) {
       if(resizeWarnings++ < 3) print("warning: frame ", framesDone, " is ", outW, "x", outH, ", fitting to canvas\n");
@@ -120,7 +210,7 @@ struct Capture : ares::Platform {
         dst[x] = src[sx] | 0xff000000;
       }
     }
-    fwrite(canvas.data(), sizeof(u32), canvas.size(), encoder);
+    if(encoder) fwrite(canvas.data(), sizeof(u32), canvas.size(), encoder);
     framesDone++;
     lastWidth = width; lastHeight = height;
     applyEvents();
@@ -308,8 +398,14 @@ struct Capture : ares::Platform {
   auto run() -> int {
     if(!audioFile.open({outBase, ".pcm"}, file::mode::write)) return print("error: cannot write audio\n"), 1;
     auto t0 = chrono::millisecond();
-    u64 lastReport = 0;
+    u64 lastReport = framesDone;
+    if(loadFile) {
+      if(!stateLoad(loadFile)) return 1;
+      applyEvents();
+    }
     while(framesDone < framesWanted) {
+      if(!traceOn && framesDone >= traceFrom) traceStart();
+      if(saveFile && framesDone == saveFrame) { stateSave(saveFile); saveFile = ""; }
       root->run();
       if(framesDone - lastReport >= 600) {
         lastReport = framesDone;
@@ -327,6 +423,8 @@ struct Capture : ares::Platform {
       encoder = nullptr;
     }
     audioFile.close();
+    traceWrite();
+    dumpMemories();
     f64 seconds = (chrono::millisecond() - t0) / 1000.0;
     // frame rate: derive from audio/video ratio (exact for the core's own clock)
     f64 fps = audioSamples ? (f64)framesDone * audioFrequency / (f64)audioSamples : 60.0;
@@ -367,6 +465,13 @@ auto nall::main(Arguments arguments) -> void {
     else if(a == "--input") inputScript = next();
     else if(a == "--region") cap.regionPrefer = next();
     else if(a == "--verbose") cap.verbose = true;
+    else if(a == "--no-video") cap.noVideo = true;
+    else if(a == "--save-state") { cap.saveFrame = next().natural(); cap.saveFile = next(); }
+    else if(a == "--load-state") { cap.loadFile = next(); cap.framesDone = next().natural(); }
+    else if(a == "--trace-68k") cap.traceFrom = next().natural();
+    else if(a == "--trace-lines") cap.traceLines = next().natural();
+    else if(a == "--trace-stop") { auto r = next().split("-"); if(r.size() == 2) { cap.stopLo = r[0].hex(); cap.stopHi = r[1].hex(); } }
+    else if(a == "--dump") { cap.dumps.append(next()); cap.dumps.append(next()); }
     else if(a == "--help") { print("see header of ares-cap.cpp\n"); return; }
   }
   if(!cap.romLocation || !frames || !cap.outBase) {
